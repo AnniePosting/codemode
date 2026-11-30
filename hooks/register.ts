@@ -135,6 +135,7 @@ export function format(r: { out: string[]; logs: string[]; error?: string }, sec
 // every exec then reads its own run's messages from the inbox and answers tool calls with its own $.
 type Msg = any
 type Daemon = { dir: string; alive: boolean; inbox: Map<number, Msg[]>; wake: Map<number, () => void> }
+const armed = new Map<string, string>() // per agent: the file a backgrounded poll task is waiting on
 const detached = new Map<string, number>() // per agent: scripts running in the background
 const finished = new Map<string, string[]>() // per agent: output of detached scripts nobody has polled yet
 const notices = new Map<string, string>() // one-line warnings shown with the next result, e.g. that the REPL restarted and lost its variables
@@ -418,13 +419,22 @@ export const register: Register = (on) => {
       })
       await $.tool.register({
         name: 'poll',
-        description: `Block until a background script finishes and return its output (waits up to ${POLL_MAX_MS / 60000} min). Rarely needed: finished output is delivered to you automatically, with your next exec result or as a new message once your turn ends.`,
+        description: `Wait for a background script to finish, as a background task: returns at once, and its completion notification carries the output (waits up to ${POLL_MAX_MS / 60000} min). Rarely needed: finished output is delivered to you automatically, with your next exec result or as a new message once your turn ends.`,
         inputSchema: { type: 'object', properties: {} },
         isDeferred: false,
       })
       // Wakes an idle main loop with finished background results, the way a background Bash task's notification does.
       // Mid-turn nothing is sent: the results ride the next exec result, or this timer once the turn ends.
       $.clock.every(1000, async () => {
+        const armedFile = armed.get('main')
+        if (armedFile && (finished.get('main')?.length || !(detached.get('main') ?? 0))) {
+          armed.delete('main')
+          const got = drain('main')
+          const left = detached.get('main') ?? 0
+          try { await $.fs.write(armedFile, [...got, left ? `${left} script(s) still running in the background.` : ''].filter(Boolean).join('\n') || '(no pending events)') } catch { finished.set('main', [...got, ...(finished.get('main') ?? [])]) }
+          return
+        }
+        if (armedFile) return // a poll task is waiting: it, not a new prompt, delivers what finishes
         if (mainBusy || !(finished.get('main')?.length)) return
         const got = drain('main')
         const left = detached.get('main') ?? 0
@@ -466,6 +476,19 @@ export const register: Register = (on) => {
 
   on('tool.call', { tool: POLL as any }, async ($, e: any, next) => {
     const key = agentKey(e)
+    if (key === 'main' && !(finished.get(key)?.length) && (detached.get(key) ?? 0) > 0 && !armed.has(key)) {
+      // The main agent's poll runs as a native background task: it returns at once, the person can keep talking,
+      // and the task's completion notification carries what finished.
+      const file = `/tmp/codemode-poll-${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
+      try {
+        armed.set(key, file)
+        const cmd = `f=${file}; n=0; until [ -e "$f" ] || [ $n -ge ${POLL_MAX_MS / 500} ]; do sleep 0.5; n=$((n+1)); done; if [ -e "$f" ]; then cat "$f"; rm -f "$f"; else echo "(poll timed out; scripts still running in the background)"; fi`
+        const r: any = await $.tool.call({ tool: 'Bash', command: cmd, run_in_background: true, description: 'Waiting for background scripts' } as any)
+        const v: any = typeof r === 'string' ? r : (r?.result ?? r?.text ?? r?.content ?? r)
+        const text = typeof v === 'string' ? v : Array.isArray(v) ? v.map((c: any) => (typeof c === 'string' ? c : c?.text ?? '')).join('') : typeof v?.text === 'string' ? v.text : JSON.stringify(v)
+        return { result: text } as any
+      } catch { armed.delete(key) } // could not background: fall through to the blocking wait
+    }
     const t0 = await $.clock.now()
     while (!(finished.get(key)?.length) && (detached.get(key) ?? 0) > 0 && (await $.clock.now()) - t0 < POLL_MAX_MS) await $.process.run(['sleep', '1']) // a $ call in flight keeps the hook inside its budget
     const got = finished.get(key) ?? []
