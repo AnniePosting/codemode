@@ -92,7 +92,7 @@ The script runs in a child with Node's permission model switched on, and everyth
 |---|---|
 | 🧠 **A persistent REPL** | Variables, functions and classes declared in one script are there in the next. I can load a big result once and keep slicing it. |
 | ⚡ **Parallel by default** | Top-level `await`, `Promise.all`, a hundred files read at once. |
-| 🌊 **Background scripts** | A script still running after 30 s detaches and keeps going (up to 2 h), and its output is delivered on its own: with the model's next `exec` result if it is mid-turn, or as a new message that wakes the session once the turn has ended, just like a background Bash task. `poll` remains for waiting on a result: in the main session it runs as a native background task that returns at once, so you can keep talking, and its completion notification carries the output (up to 10 min). The next script starts straight away. |
+| 🌊 **Background scripts** | A script still running after 30 s detaches and keeps going (up to 2 h). The moment it detaches, the mod starts a native background task, so it shows in Claude Code's own background-task panel ("Script #3: …"), and that task's completion notification delivers the output and wakes an idle session, with no fake user message. If you stop that task from the panel, the output falls back to a normal message. `poll` is rarely needed now: in the main session it returns at once, and says so if a task is already waiting. The next script starts straight away. |
 | 🗜️ **Context that stays small** | Only `return` values, `text()` and `log()` come back to me. `preview(x, n)` keeps big results honest. |
 | 🔎 **Tool discovery** | `searchTools()` and `describeTool()` find any MCP or built-in tool from inside a script. |
 | 🗃️ **A tiny key-value store** | `store(k, v)` / `load(k)` survive across scripts (1 MiB cap). |
@@ -116,6 +116,7 @@ $`git log --oneline | head -5`.text()        // shell, ${values} are auto-quoted
 $`make`.cwd('/src').env({ CI: '1' }).timeout(60_000)
 
 file('notes.md').text()   // .json()  .lines()  .exists()  .slice(offset, limit)
+// files over 3 MB are read in blocks of whole lines; a single line over ~3 MB throws instead of returning a cut-off stub
 write('out.txt', 'hello')
 edit('a.ts', 'oldName', 'newName', { all: true })
 
