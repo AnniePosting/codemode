@@ -87,11 +87,32 @@ function makeShell(tools) {
 
 // ---- files: file(), write(), edit() over the Read, Write and Edit tools ----
 function makeFiles(tools, $) {
+  // The Bash tool hands a script at most ~4 MiB; a bigger cat comes back as a short "<persisted-output>" stub. So a big file is read in blocks of whole lines.
+  const BIG = 3000000
+  const stub = (s) => s.startsWith('<persisted-output>') || s.includes('could not be read back')
+  const readAll = async (path) => {
+    const s = await $`n=$(stat -c %s -- ${path}) && if [ "$n" -le ${BIG} ]; then cat -- ${path}; else echo "__CODEMODE_BIG__ $n"; fi`.text()
+    if (!s.startsWith('__CODEMODE_BIG__ ')) { if (stub(s)) throw new Error('file() could not read ' + path + ' in one piece; use file(path).slice(offset, limit) or rg/head -c'); return s }
+    const size = Number(s.slice(17)), nl = Number((await $`wc -l < ${path}`.text()).trim()) + 1
+    let per = Math.max(1, Math.floor(2000000 / Math.max(1, size / nl)))
+    const parts = []
+    for (let a = 1; a <= nl;) { // lines vary in size: a block that comes back as a stub is halved and retried
+      const part = await $`sed -n ${a + ',' + (a + per - 1) + 'p'} -- ${path}`.text()
+      if (stub(part)) {
+        if (per === 1) throw new Error('file() cannot read ' + path + ': line ' + a + ' alone is too big; use rg -o or head -c')
+        per = Math.max(1, Math.floor(per / 2))
+        continue
+      }
+      parts.push(part)
+      a += per
+    }
+    return parts.join('')
+  }
   const file = (path) => ({
     name: path,
-    text: () => $`cat -- ${path}`.text(),
-    json: async () => JSON.parse(await $`cat -- ${path}`.text()),
-    lines: async () => (await $`cat -- ${path}`.text()).split('\n'),
+    text: () => readAll(path),
+    json: async () => JSON.parse(await readAll(path)),
+    lines: async () => (await readAll(path)).split('\n'),
     exists: async () => (await $`test -e ${path}`.nothrow()).exitCode === 0,
     slice: async (offset = 1, limit = 2000) => (await $`sed -n ${offset + ',' + (offset + limit - 1) + 'p'} -- ${path}`.text()),
   })
@@ -100,12 +121,17 @@ function makeFiles(tools, $) {
     const pairs = Array.isArray(a) ? a : [[a, b]]
     const o = Array.isArray(a) ? b || {} : opts
     let replacements = 0
-    try {
-      await tools.Read({ file_path: path }) // the Edit tool wants the file read in this session first
-      for (const [old, next] of pairs) {
-        await tools.Edit({ file_path: path, old_string: old, new_string: next, replace_all: !!o.all })
-        replacements += 1
+    // Edit first: it usually works without a prior Read. Only if it complains about the file not being read (or having changed since), read one line (hidden from the display) and retry once.
+    const one = async (old, next) => {
+      const input = { file_path: path, old_string: old, new_string: next, replace_all: !!o.all }
+      try { await tools.Edit(input) } catch (e) {
+        if (!/read|modified|changed/i.test(String(e && e.message || e))) throw e
+        await tools.Read({ file_path: path, limit: 1, _quiet: true })
+        await tools.Edit(input)
       }
+    }
+    try {
+      for (const [old, next] of pairs) { await one(old, next); replacements += 1 }
       return { ok: true, replacements }
     } catch (e) {
       if (o.soft) return { ok: false, replacements, error: String(e && e.message || e) }
@@ -278,7 +304,12 @@ function execute(q) {
 function startNext() { while (!fg && queue.length) execute(queue.shift()) }
 
 const ppid0 = process.ppid
-setInterval(() => {
+// Idle, nothing needs the loop: wake on a file event (inotify) or a slow heartbeat. While a script runs or a tool call is out, tick fast so replies land at once.
+const FAST_MS = 8, RUN_MS = 250, IDLE_MS = 1000
+let timer = null
+const wake = () => { clearTimeout(timer); timer = setTimeout(tick, 0) }
+try { fs.watch(dir, wake) } catch {} // the heartbeat still works without it, just 1 s slower to notice a new script
+function tick() {
   if (process.ppid !== ppid0) process.exit(0) // the session ended: do not outlive it
   const now = Date.now()
   for (const r of active) { // a script's own running time: the time it is not waiting on a tool call
@@ -307,4 +338,7 @@ setInterval(() => {
     queue.push(q)
   }
   startNext()
-}, 8)
+  clearTimeout(timer)
+  timer = setTimeout(tick, pending.size || queue.length ? FAST_MS : active.size ? RUN_MS : IDLE_MS)
+}
+tick()

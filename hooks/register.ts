@@ -33,7 +33,7 @@ const agentKey = (e: any) => String(e.agentId ?? 'main')
 // ---- display only: what the transcript shows for an exec call (the script itself stays in the tool input) ----
 // The transcript hides the script and lists each inner call as its own entry under a grey count line; the plugin API
 // cannot make an engine entry per call, so the exec row is redrawn (ui.render) from a log of the calls the script made.
-type Call = { label: string; detail: string; out: string; kind: 'search' | 'read' | 'shell' | 'edit' | 'scratch' | 'other'; err: boolean; added: number }
+type Call = { label: string; detail: string; out: string; kind: 'search' | 'read' | 'shell' | 'edit' | 'scratch' | 'other'; err: boolean; added: number; pending?: boolean }
 const opened = new Set<string>() // exec rows the person opened by clicking the summary line
 const logs = new Map<string, Call[]>() // exec's tool_use_id -> its inner calls, in completion order
 const LOG_KEEP = 200
@@ -51,7 +51,9 @@ export function describeCall(tool: string, input: any, text: string, err: boolea
     const cmd = i.command as string
     const cat = /^cat -- ('(?:[^']|'\\'')*')$/s.exec(cmd)
     const sed = /^sed -n '(\d+),(\d+)p' -- ('(?:[^']|'\\'')*')$/s.exec(cmd)
-    if (/^test -e '/.test(cmd)) return null
+    if (/^test -e '/.test(cmd) || /^wc -l < /.test(cmd)) return null
+    const big = /^n=\$\(stat -c %s -- ('(?:[^']|'\\'')*')\) && if /s.exec(cmd)
+    if (big) return text.startsWith('__CODEMODE_BIG__') ? null : { ...base, kind: 'read', label: 'Read', detail: unq(big[1]!), out: err ? 'Error: ' + text : `Read ${plural(lineCount(text), 'line')}` }
     if (cat) return { ...base, kind: 'read', label: 'Read', detail: unq(cat[1]!), out: err ? 'Error: ' + text : `Read ${plural(lineCount(text), 'line')}` }
     if (sed) return { ...base, kind: 'read', label: 'Read', detail: `${unq(sed[3]!)} · lines ${sed[1]}-${sed[2]}`, out: err ? 'Error: ' + text : `Read ${plural(lineCount(text), 'line')}` }
   }
@@ -134,8 +136,9 @@ export function format(r: { out: string[]; logs: string[]; error?: string }, sec
 // One long-lived REPL child per session (repl.js). Its stdout is read by a loop started in the first exec's hook;
 // every exec then reads its own run's messages from the inbox and answers tool calls with its own $.
 type Msg = any
-type Daemon = { dir: string; alive: boolean; inbox: Map<number, Msg[]>; wake: Map<number, () => void> }
-const armed = new Map<string, string>() // per agent: the file a backgrounded poll task is waiting on
+type Daemon = { dir: string; alive: boolean; inbox: Map<number, Msg[]>; wake: Map<number, () => void>; sl: Map<number, Promise<boolean>> }
+const armed = new Map<string, string>() // per agent: the file a native background task (the blue panel) is waiting on
+const awaiting = new Map<string, { file: string; t: number; text: string }>() // output handed to that task, until the task has taken it
 const detached = new Map<string, number>() // per agent: scripts running in the background
 const finished = new Map<string, string[]>() // per agent: output of detached scripts nobody has polled yet
 const notices = new Map<string, string>() // one-line warnings shown with the next result, e.g. that the REPL restarted and lost its variables
@@ -148,6 +151,16 @@ function drain(key: string): string[] {
   const got = finished.get(key) ?? []
   finished.set(key, [])
   return got
+}
+
+// The row is redrawn from the call log; a script making hundreds of calls must not redraw it hundreds of times, so at most one redraw per 100 ms (a trailing one catches the last change).
+let lastInv = 0
+let invTimer: any = null
+function poke($: any) {
+  const now = Date.now()
+  if (now - lastInv >= 100) { lastInv = now; $.ui.invalidate('ui.render'); return }
+  if (invTimer) return
+  try { invTimer = setTimeout(() => { invTimer = null; lastInv = Date.now(); try { $.ui.invalidate('ui.render') } catch {} }, 100) } catch { $.ui.invalidate('ui.render') }
 }
 
 function trackLog(e: any): Call[] | undefined {
@@ -164,7 +177,7 @@ async function ensureDaemon($: any, key: string): Promise<Daemon> {
   if (live?.alive) return live
   if (live) notices.set(key, 'Note: the REPL restarted, so variables and functions from earlier scripts are gone.')
   const dir = (await $.process.run(['mktemp', '-d'])).stdout.trim()
-  const d: Daemon = { dir, alive: true, inbox: new Map(), wake: new Map() }
+  const d: Daemon = { dir, alive: true, inbox: new Map(), wake: new Map(), sl: new Map() }
   const push = (run: number, m: Msg) => {
     const q = d.inbox.get(run) ?? []
     q.push(m)
@@ -197,7 +210,9 @@ async function nextMsg($: any, d: Daemon, run: number): Promise<Msg> {
     if (q?.length) return q.shift()
     if (!d.alive) return { t: 'dead' }
     const woke = new Promise<boolean>((res) => { d.wake.set(run, () => { d.wake.delete(run); res(true) }) })
-    const woken = await Promise.race([woke, $.process.run(['sleep', '2']).then(() => false, () => false)])
+    // One sleep per run, reused across waits: a script making 1000 calls would otherwise start 1000 sleep processes.
+    const sl = d.sl.get(run) ?? (() => { const s = $.process.run(['sleep', '2']).then(() => false, () => false).then((v: boolean) => { d.sl.delete(run); return v }); d.sl.set(run, s); return s })()
+    const woken = await Promise.race([woke, sl])
     if (woken) return d.inbox.get(run)!.shift()
     d.wake.delete(run)
   }
@@ -251,10 +266,26 @@ function capError(s: string): string {
   return s.slice(0, half) + `\n[… ${s.length - ERROR_MAX} more characters …]\n` + s.slice(-half)
 }
 
-async function toolReply($: any, real: Map<string, string>, m: any, log?: Call[]): Promise<object> {
+async function toolReply($: any, real: Map<string, string>, m0: any, log?: Call[]): Promise<object> {
+  // _quiet marks a call the REPL makes for its own bookkeeping (e.g. the retry Read inside edit()): it runs, but is not shown or counted.
+  const { _quiet, ...rest } = m0.input ?? {}
+  const m = { ...m0, input: rest }
+  const hidden = !log || !!_quiet
+  let entry: Call | null = null
+  // The call appears as soon as it starts (marked pending) and is filled in when it ends, so a long build is visible while it runs.
+  const begin = (tool: string) => {
+    if (hidden || tool === 'ToolSearch') return
+    try { const c = describeCall(tool, m.input, '', false); if (c) { c.out = ''; c.pending = true; entry = c; log!.push(c); poke($) } } catch {}
+  }
   const note = (tool: string, text: string, err: boolean) => {
-    if (!log || tool === 'ToolSearch') return
-    try { const c = describeCall(tool, m.input, text, err); if (c) { log.push(c); $.ui.invalidate('ui.render') } } catch {}
+    if (hidden || tool === 'ToolSearch') return
+    try {
+      const c = describeCall(tool, m.input, text, err)
+      if (c && entry) Object.assign(entry, c, { pending: false })
+      else if (c) log!.push(c)
+      else if (entry) log!.splice(log!.indexOf(entry), 1)
+      poke($)
+    } catch {}
   }
   try {
     let tool = real.get(m.tool)
@@ -262,6 +293,7 @@ async function toolReply($: any, real: Map<string, string>, m: any, log?: Call[]
     let shim = ''
     if (tool.startsWith('shim:')) { shim = tool.slice(5); tool = shim }
     if (tool === 'Skill') throw new Error('a skill cannot be loaded from a script here (its instructions would not reach you): call the Skill tool directly')
+    begin(tool)
     const r: any = shim ? await $.tool.call({ tool: 'Bash', command: shimCommand(shim, m.input ?? {}) } as any) : await $.tool.call({ ...m.input, tool } as any)
     if (r.deny !== undefined) throw new Error(String(r.deny))
     // A failed tool's text (a non-zero exit's output included) reaches the script whole, like a successful one's.
@@ -301,11 +333,26 @@ async function setup($: any, e: any) {
   }
 }
 
+// Starts the native background task (shows in the blue background-task panel) that waits for the file armed.get(key) names.
+// The task ends when the file appears and prints it, so its completion notification carries the scripts' output and wakes an idle session.
+// It waits as long as a script may run, so it never ends by timing out while a script is still going.
+let armFailed = 0 // when the last attempt failed: the timer does not retry for 30 s
+async function arm($: any, key: string, description: string): Promise<string | null> {
+  const file = `/tmp/codemode-poll-${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
+  armed.set(key, file)
+  try {
+    const cmd = `f=${file}; n=0; until [ -e "$f" ] || [ $n -ge ${(ASYNC_WALL_CAP_MS + 120000) / 500} ]; do sleep 0.5; n=$((n+1)); done; if [ -e "$f" ]; then cat "$f"; rm -f "$f"; else echo "(scripts still running in the background; the wait timed out)"; fi`
+    const r: any = await $.tool.call({ tool: 'Bash', command: cmd, run_in_background: true, description: clip(description, 80) } as any)
+    const v: any = typeof r === 'string' ? r : (r?.result ?? r?.text ?? r?.content ?? r)
+    return typeof v === 'string' ? v : Array.isArray(v) ? v.map((c: any) => (typeof c === 'string' ? c : c?.text ?? '')).join('') : typeof v?.text === 'string' ? v.text : JSON.stringify(v)
+  } catch { armed.delete(key); armFailed = Date.now(); return null }
+}
+
 async function runExec($: any, e: any): Promise<any> {
   const r = await runExecInner($, e)
   const key = agentKey(e), note = notices.get(key)
   if (note && typeof r?.result === 'string') { notices.delete(key); r.result = `${note}\n${r.result}` }
-  const bg = typeof r?.result === 'string' ? drain(key) : []
+  const bg = typeof r?.result === 'string' && !armed.has(key) ? drain(key) : [] // while a background task is armed it delivers the output, so nothing arrives twice
   if (bg.length) r.result = `${r.result}\n\n[Background scripts that finished meanwhile]\n${bg.join('\n\n')}`
   return r
 }
@@ -363,6 +410,7 @@ async function runExecInner($: any, e: any): Promise<any> {
     detached.set(key, (detached.get(key) ?? 0) + 1)
     void pump(false).then(conclude).then(async (r: any) => { await $.fs.write(out, r.result); finished.set(key, [...(finished.get(key) ?? []), `Script #${run} finished (also in ${out}):\n${r.result}`]) }).catch(async (err: any) => { await $.fs.write(out, `Script failed: ${err?.message ?? err}`).catch(() => {}); finished.set(key, [...(finished.get(key) ?? []), `Script #${run} failed: ${err?.message ?? err}`]) }).finally(async () => { detached.set(key, (detached.get(key) ?? 1) - 1); files = []; })
     files = []
+    if (key === 'main' && !armed.has(key)) await arm($, key, `Script #${run}: ${clip(oneLine(s.code.replace(/^(\s*\/\/[^\n]*\n)+/, '')), 60)}`)
     return { result: `Script #${run} is still running after ${DETACH_MS / 1000}s and has been detached to the background (limit ${ASYNC_WALL_CAP_MS / 3600000} h). Its calls go on. The next script starts now and runs beside it; they share variables. When it ends, its output is written to ${out} and delivered to you on its own (with your next exec result, or as a new message once your turn ends): do not poll in a loop.` } as any
   } catch (err: any) {
     return { result: `Script failed: ${err?.message ?? err}` } as any
@@ -419,22 +467,35 @@ export const register: Register = (on) => {
       })
       await $.tool.register({
         name: 'poll',
-        description: `Wait for a background script to finish, as a background task: returns at once, and its completion notification carries the output (waits up to ${POLL_MAX_MS / 60000} min). Rarely needed: finished output is delivered to you automatically, with your next exec result or as a new message once your turn ends.`,
+        description: `Wait for a background script to finish, as a background task: returns at once, and its completion notification carries the output (waits up to ${POLL_MAX_MS / 60000} min). Rarely needed: a script that goes to the background already waits in a native background task, and its output is delivered to you automatically.`,
         inputSchema: { type: 'object', properties: {} },
         isDeferred: false,
       })
       // Wakes an idle main loop with finished background results, the way a background Bash task's notification does.
       // Mid-turn nothing is sent: the results ride the next exec result, or this timer once the turn ends.
       $.clock.every(1000, async () => {
+        // Output was handed to the background task but nobody took it (the person stopped the task in the panel): deliver it as a message instead.
+        const w = awaiting.get('main')
+        if (w && Date.now() - w.t > 5000) {
+          awaiting.delete('main')
+          const left = (await $.process.run(['sh', '-c', `[ -e ${w.file} ] && echo y`]).catch(() => ({ stdout: '' }))).stdout.trim() === 'y'
+          if (left) {
+            await $.process.run(['rm', '-f', w.file]).catch(() => {})
+            try { await $.prompt.submit({ text: ['Code mode: background script output.', w.text].join('\n\n') }) } catch { finished.set('main', [w.text, ...(finished.get('main') ?? [])]) }
+          }
+        }
         const armedFile = armed.get('main')
         if (armedFile && (finished.get('main')?.length || !(detached.get('main') ?? 0))) {
           armed.delete('main')
           const got = drain('main')
           const left = detached.get('main') ?? 0
-          try { await $.fs.write(armedFile, [...got, left ? `${left} script(s) still running in the background.` : ''].filter(Boolean).join('\n') || '(no pending events)') } catch { finished.set('main', [...got, ...(finished.get('main') ?? [])]) }
+          const text = [...got, left ? `${left} script(s) still running in the background.` : ''].filter(Boolean).join('\n') || '(no pending events)'
+          try { await $.fs.write(armedFile, text); awaiting.set('main', { file: armedFile, t: Date.now(), text }) } catch { finished.set('main', [...got, ...(finished.get('main') ?? [])]) }
           return
         }
-        if (armedFile) return // a poll task is waiting: it, not a new prompt, delivers what finishes
+        if (armedFile) return // a background task is waiting: it, not a new prompt, delivers what finishes
+        // Scripts still run but the task that waited for them has delivered: arm another one, so the next result also arrives natively.
+        if ((detached.get('main') ?? 0) > 0 && !awaiting.has('main') && Date.now() - armFailed > 30000) { await arm($, 'main', `Background scripts (${detached.get('main')} running)`); return }
         if (mainBusy || !(finished.get('main')?.length)) return
         const got = drain('main')
         const left = detached.get('main') ?? 0
@@ -476,18 +537,13 @@ export const register: Register = (on) => {
 
   on('tool.call', { tool: POLL as any }, async ($, e: any, next) => {
     const key = agentKey(e)
-    if (key === 'main' && !(finished.get(key)?.length) && (detached.get(key) ?? 0) > 0 && !armed.has(key)) {
-      // The main agent's poll runs as a native background task: it returns at once, the person can keep talking,
-      // and the task's completion notification carries what finished.
-      const file = `/tmp/codemode-poll-${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
-      try {
-        armed.set(key, file)
-        const cmd = `f=${file}; n=0; until [ -e "$f" ] || [ $n -ge ${POLL_MAX_MS / 500} ]; do sleep 0.5; n=$((n+1)); done; if [ -e "$f" ]; then cat "$f"; rm -f "$f"; else echo "(poll timed out; scripts still running in the background)"; fi`
-        const r: any = await $.tool.call({ tool: 'Bash', command: cmd, run_in_background: true, description: 'Waiting for background scripts' } as any)
-        const v: any = typeof r === 'string' ? r : (r?.result ?? r?.text ?? r?.content ?? r)
-        const text = typeof v === 'string' ? v : Array.isArray(v) ? v.map((c: any) => (typeof c === 'string' ? c : c?.text ?? '')).join('') : typeof v?.text === 'string' ? v.text : JSON.stringify(v)
-        return { result: text } as any
-      } catch { armed.delete(key) } // could not background: fall through to the blocking wait
+    if (key === 'main') {
+      // The main agent never blocks: a native background task (blue panel) waits and its notification carries the output; the person can keep talking.
+      if (armed.has(key)) return { result: 'Already waiting in a background task (see the background-task panel); its completion notification delivers the output. Do not poll again.' } as any
+      if (!(finished.get(key)?.length) && (detached.get(key) ?? 0) > 0) {
+        const r = await arm($, key, 'Waiting for background scripts')
+        if (r !== null) return { result: r } as any
+      }
     }
     const t0 = await $.clock.now()
     while (!(finished.get(key)?.length) && (detached.get(key) ?? 0) > 0 && (await $.clock.now()) - t0 < POLL_MAX_MS) await $.process.run(['sleep', '1']) // a $ call in flight keeps the hook inside its budget
@@ -534,10 +590,15 @@ export const register: Register = (on) => {
       const shown = p.isExpanded || opened.has(p.tool_use_id)
       const id = p.tool_use_id
       const rows: any[] = [Button({ key: `codemode-${id}`, label: head, plain: true, children: words, onPress: () => { if (!opened.delete(id)) opened.add(id); $.ui.invalidate('ui.render') } } as any)]
+      const cur = p.isRunning && !shown ? [...calls].reverse().find((c) => c.pending) : undefined
+      if (cur) rows.push(Text({ dimColor: true, children: `  ${cur.label}(${cur.detail})` }))
       if (shown) {
-        for (const c of calls) {
-          rows.push(Text({ children: ['● ', Text({ bold: true, children: c.label }), Text({ dimColor: true, children: `(${c.detail})` })] }))
-          if (c.out) rows.push(Text({ dimColor: !c.err, color: c.err ? 'red' : undefined, children: c.out.split('\n').map((l, i) => (i ? '     ' : '  ⎿  ') + l).join('\n') }))
+        // A script may make thousands of calls; the engine stops drawing past 100000 characters, so only the latest ones are listed, each result bounded.
+        const SHOW = 60
+        if (calls.length > SHOW) rows.push(Text({ dimColor: true, children: `  … ${plural(calls.length - SHOW, 'earlier call')} not listed` }))
+        for (const c of calls.slice(-SHOW)) {
+          rows.push(Text({ children: ['● ', Text({ bold: true, children: c.label }), Text({ dimColor: true, children: `(${clip(c.detail, 200)})` })] }))
+          if (c.out) rows.push(Text({ dimColor: !c.err, color: c.err ? 'red' : undefined, children: c.out.split('\n').slice(0, 12).map((l, i) => (i ? '     ' : '  ⎿  ') + clip(l, 240)).join('\n') }))
         }
       }
       const bad = !p.isRunning && !p.isExpanded ? failure(p.output) : ''
